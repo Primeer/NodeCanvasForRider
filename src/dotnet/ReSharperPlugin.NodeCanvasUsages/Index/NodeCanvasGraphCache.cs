@@ -73,7 +73,7 @@ public class NodeCanvasGraphCache : DeferredCacheBase<NodeCanvasFileData>, IGrap
     {
         myDetector = detector;
         myDocuments = documents;
-        var settings = settingsStore.BindToContextLive(lifetime, ContextRange.Smart(solution.ToDataContext()));
+        var settings = settingsStore.BindToContextLive(lifetime, ContextRange.Smart(solution.ToDataContext2()));
         myEnabled = settings.GetValueProperty(lifetime, (NodeCanvasSettings s) => s.Enabled);
         myIncludeBound = settings.GetValueProperty(lifetime, (NodeCanvasSettings s) => s.IncludeBoundGraphs);
     }

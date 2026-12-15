@@ -20,7 +20,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            build/gradle-jvm
+            ~/AppData/Local/gradle-jvm
             ~/.nuget/packages
             ~/.gradle/caches
             ~/.gradle/wrapper
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            build/gradle-jvm
+            ~/AppData/Local/gradle-jvm
             ~/.nuget/packages
             ~/.gradle/caches
             ~/.gradle/wrapper

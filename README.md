@@ -47,7 +47,7 @@ NodeCanvas 3.x serialization is supported.
 
 ## Installation
 
-Requires **Rider 2025.3** (builds 253.\*) with the bundled **Unity Support** plugin enabled.
+Requires **Rider 2026.2** (builds 262.\*) with the bundled **Unity Support** plugin enabled. For Rider 2025.3, use plugin version 0.1.1.
 
 - **From disk**: download `ReSharperPlugin.NodeCanvasUsages-<version>.zip` from the
   [releases](../../releases) (or build it, see below), then in Rider go to *Settings → Plugins → ⚙ → Install Plugin from
@@ -109,9 +109,9 @@ Settings › Languages & Frameworks › NodeCanvas Usages:
 
 Requirements:
 - .NET SDK 9+;
-- Rider 2025.3.4 locally, to build against it instead of downloading the SDK distribution (~3 GB).
+- Rider 2026.2.5.1 locally, to build against it instead of downloading the SDK distribution (~3 GB).
 
-The Gradle wrapper downloads its own JDK.
+The Gradle wrapper downloads JDK 25.
 
 ```bash
 ./gradlew buildPlugin -PLocalRiderPath=/Applications/Rider.app   # → output/*.zip

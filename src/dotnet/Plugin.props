@@ -3,7 +3,7 @@
   <PropertyGroup>
     <!-- See https://www.nuget.org/packages/JetBrains.ReSharper.SDK -->
     <!-- ONE PLACE TO UPDATE together with ProductVersion/SinceBuild/UntilBuild in gradle.properties -->
-    <SdkVersion>2025.3.4</SdkVersion>
+    <SdkVersion>2026.2.5.1</SdkVersion>
 
     <Title>NodeCanvasUsages</Title>
     <Description>Shows, navigates and refactors usages of C# members in NodeCanvas graphs (Behaviour Trees, FSMs, Dialogue Trees).</Description>

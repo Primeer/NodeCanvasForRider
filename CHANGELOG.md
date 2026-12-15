@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## 0.2.0
+- Support Rider 2026.2 (build 262.*), targeting Rider 2026.2.5.1 and its bundled Unity Support plugin.
+
 ## 0.1.1
 - Renaming several members referenced from one graph (a Base/Derived hierarchy, "rename overloads", a property with its backing field) no longer corrupts the asset: each graph gets one combined edit
 - Type and namespace renames touch only type names in graphs: node names, dialogue text, variable names and assembly names (an asmdef named like the namespace) stay as they are

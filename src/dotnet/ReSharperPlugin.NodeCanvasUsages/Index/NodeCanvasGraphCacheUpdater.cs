@@ -43,7 +43,7 @@ public class NodeCanvasGraphCacheUpdater
         detector.Appeared += Rebuild;
         lifetime.OnTermination(() => detector.Appeared -= Rebuild);
 
-        settingsStore.BindToContextLive(lifetime, ContextRange.Smart(solution.ToDataContext()))
+        settingsStore.BindToContextLive(lifetime, ContextRange.Smart(solution.ToDataContext2()))
             .GetValueProperty(lifetime, (NodeCanvasSettings s) => s.Enabled)
             .Change.Advise_NoAcknowledgement(lifetime, args =>
             {

@@ -3,7 +3,7 @@ import org.jetbrains.intellij.platform.gradle.Constants
 plugins {
     id("java")
     alias(libs.plugins.kotlinJvm)
-    id("org.jetbrains.intellij.platform") version "2.10.5"     // See https://github.com/JetBrains/intellij-platform-gradle-plugin/releases
+    id("org.jetbrains.intellij.platform") version "2.20.1"     // See https://github.com/JetBrains/intellij-platform-gradle-plugin/releases
     id("me.filippov.gradle.jvm.wrapper") version "0.15.0"
 }
 
@@ -92,7 +92,7 @@ val testDotNet by tasks.registering {
 tasks.buildPlugin {
     doLast {
         copy {
-            from("${buildDir}/distributions/${rootProject.name}-${version}.zip")
+            from(archiveFile)
             into("${rootDir}/output")
         }
     }
@@ -108,6 +108,7 @@ dependencies {
             }
         }
         jetbrainsRuntime()
+        bundledModule("intellij.rider.rdclient.dotnet") // SimpleOptionsPage
         bundledPlugin("com.intellij.resharper.unity")
     }
 }
