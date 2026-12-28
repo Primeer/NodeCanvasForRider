@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.Constants
+import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 
 plugins {
     id("java")
@@ -133,7 +134,8 @@ tasks.patchPluginXml {
     }.take(1).joinToString())
 }
 
-tasks.prepareSandbox {
+// runIde has its own sandbox. Every sandbox needs the same backend as the distributable ZIP.
+tasks.withType<PrepareSandboxTask>().configureEach {
     dependsOn(compileDotNet)
 
     val outputFolder = "${rootDir}/src/dotnet/${DotnetPluginId}/bin/${DotnetPluginId}.Rider/${BuildConfiguration}"

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## 0.2.1
+- Index members and types together and reuse resolved usages while the graph index and PSI are unchanged.
+- Use the same indexed graph edits for Rename and the moved-type quick-fix, including simultaneous member and type changes.
+- Track blackboard field and property bindings, generic method arguments and assembly-qualified declaring types.
+- Check getter and setter availability and signatures when resolving graph calls.
+- Preserve individual navigation positions in recovery strings and folded YAML. Skip malformed graphs without affecting adjacent documents.
+- Include the .NET backend in the Gradle `runIde` sandbox.
+
 ## 0.2.0
 - Support Rider 2026.2 (build 262.*), targeting Rider 2026.2.5.1 and its bundled Unity Support plugin.
 

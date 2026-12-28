@@ -37,9 +37,12 @@ public class NodeCanvasUsageInspectionsSuppressor : IUsageInspectionsSuppressor
             return ImplicitUseFlags.Empty;
 
         var kind = (ImplicitUseKindFlags)0;
-        if (usages.Any(u => u.Usage.IsWrite || u.Usage.Kind == UsageKind.Set))
+        var binding = usages.Any(u => u.Usage.Kind == UsageKind.Binding);
+        if (usages.Any(u => u.Usage.IsWrite) ||
+            binding && member is IField { IsReadonly: false, IsConstant: false } or IProperty { IsWritable: true })
             kind |= ImplicitUseKindFlags.Assign;
-        if (usages.Any(u => !u.Usage.IsWrite && u.Usage.Kind != UsageKind.Set))
+        if (usages.Any(u => !u.Usage.IsWrite && u.Usage.Kind != UsageKind.Binding) ||
+            binding && member is IField or IProperty { IsReadable: true })
             kind |= ImplicitUseKindFlags.Access;
         return new ImplicitUseFlags(kind, ImplicitUseTargetFlags.Itself, default);
     }

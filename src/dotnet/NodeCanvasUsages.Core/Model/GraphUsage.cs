@@ -26,14 +26,18 @@ public enum UsageKind
 
     /// <summary>Field read or written (<c>GetField</c>, <c>SetField</c>, ...).</summary>
     Field,
+
+    /// <summary>A blackboard variable bound to a property or field via <c>_propertyPath</c>.</summary>
+    Binding,
 }
 
-/// <summary>One reference from a NodeCanvas graph to a C# member, as stored in <c>_baseInfo</c>.</summary>
+/// <summary>One reference from a NodeCanvas graph to a C# member, as stored in <c>_baseInfo</c> or <c>_propertyPath</c>.</summary>
 public sealed class GraphUsage : IEquatable<GraphUsage>
 {
     public GraphUsage(string graphName, GraphKind graphKind, string? boundOwner, int nodeIndex, string ownerLabel,
                       string nodeTitle, UsageKind kind, string typeName, string memberName, string? returnType,
-                      string? paramsInfo, string? agent, string taskType, bool isWrite, string? missingType, int offset)
+                      string? paramsInfo, string? agent, string taskType, bool isWrite, string? missingType, int offset,
+                      string? genericArgumentsInfo = null)
     {
         GraphName = graphName;
         GraphKind = graphKind;
@@ -42,10 +46,10 @@ public sealed class GraphUsage : IEquatable<GraphUsage>
         OwnerLabel = ownerLabel;
         NodeTitle = nodeTitle;
         Kind = kind;
-        TypeName = typeName;
-        MemberName = memberName;
-        ReturnType = returnType;
-        ParamsInfo = paramsInfo;
+        Reference = new MemberRef(typeName, memberName, paramsInfo, kind == UsageKind.Field, returnType,
+            genericArgumentsInfo, kind == UsageKind.Binding);
+        PlainMemberName = Reference.PlainMemberName;
+        DeclaringTypeName = ClrTypeNames.Definition(typeName);
         Agent = agent;
         TaskType = taskType;
         IsWrite = isWrite;
@@ -75,15 +79,21 @@ public sealed class GraphUsage : IEquatable<GraphUsage>
     public UsageKind Kind { get; }
 
     /// <summary>CLR full name of the type the member was accessed on (nested types use <c>+</c>).</summary>
-    public string TypeName { get; }
+    public string TypeName => Reference.TypeName;
+
+    /// <summary>The CLR definition used for PSI lookup, without constructed arguments or assembly.</summary>
+    public string DeclaringTypeName { get; }
 
     /// <summary>Second part of <c>_baseInfo</c> as written (<c>get_Name</c> for property getters).</summary>
-    public string MemberName { get; }
+    public string MemberName => Reference.MemberName;
 
-    public string? ReturnType { get; }
+    public string? ReturnType => Reference.ReturnType;
 
     /// <summary><c>_paramsInfo</c> (parameter CLR names joined with <c>|</c>), <c>null</c> for fields.</summary>
-    public string? ParamsInfo { get; }
+    public string? ParamsInfo => Reference.ParamsInfo;
+
+    /// <summary>Concrete method type arguments in reflection order, separated by pipes.</summary>
+    public string? GenericArgumentsInfo => Reference.GenericArgumentsInfo;
 
     /// <summary>Name of the blackboard variable used as the call target (<c>overrideAgent._name</c>).</summary>
     public string? Agent { get; }
@@ -97,14 +107,15 @@ public sealed class GraphUsage : IEquatable<GraphUsage>
     /// <summary><c>_missingType</c> when found inside the <c>_recoveryState</c> of a Missing* wrapper.</summary>
     public string? MissingType { get; }
 
-    /// <summary>Character offset in the file (start of the <c>_baseInfo</c> value, or of the enclosing string).</summary>
+    /// <summary>Character offset in the file (start of the serialized reference value).</summary>
     public int Offset { get; }
 
     /// <summary>Member name without <c>get_</c>/<c>set_</c>.</summary>
-    public string PlainMemberName => StripAccessorPrefix(MemberName);
+    public string PlainMemberName { get; }
 
-    public bool IsPropertyAccessor => MemberName.StartsWith("get_", StringComparison.Ordinal) ||
-                                      MemberName.StartsWith("set_", StringComparison.Ordinal);
+    public bool IsPropertyAccessor => PlainMemberName != MemberName;
+
+    public MemberRef Reference { get; }
 
     public string Presentation => $"{GraphName} {OwnerLabel} — {NodeTitle}";
 
@@ -115,8 +126,7 @@ public sealed class GraphUsage : IEquatable<GraphUsage>
 
     public bool Equals(GraphUsage? other) =>
         other != null && GraphName == other.GraphName && OwnerLabel == other.OwnerLabel &&
-        TypeName == other.TypeName && MemberName == other.MemberName && ParamsInfo == other.ParamsInfo &&
-        Offset == other.Offset && Kind == other.Kind && MissingType == other.MissingType;
+        Reference.Equals(other.Reference) && Offset == other.Offset && Kind == other.Kind && MissingType == other.MissingType;
 
     public override bool Equals(object? obj) => Equals(obj as GraphUsage);
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace NodeCanvasUsages.Core.Json;
 
@@ -43,6 +44,19 @@ public sealed class JsonString : JsonNode
 {
     public JsonString(string value) => Value = value;
     public string Value { get; }
+
+    /// <summary>Compose this string's JSON escape positions with the enclosing scalar's source map.</summary>
+    internal int[] MapOffsets(string source, int[] outer)
+    {
+        var map = new int[Value.Length];
+        for (int i = 0, pos = Start + 1; i < map.Length; i++, pos++)
+        {
+            map[i] = outer[pos];
+            if (source[pos] == '\\')
+                pos += source[pos + 1] == 'u' ? 5 : 1;
+        }
+        return map;
+    }
 }
 
 /// <summary>Number, <c>true</c>, <c>false</c> or <c>null</c>, kept as written.</summary>
@@ -58,11 +72,17 @@ public sealed class JsonLiteral : JsonNode
 /// </summary>
 public static class FsJson
 {
-    public static JsonNode Parse(string text)
+    private const int MaxDepth = 128;
+    private static readonly Regex ourNumber = new(@"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    public static JsonNode Parse(string text) => Parse(text, 0);
+
+    internal static JsonNode Parse(string text, int depth)
     {
         var parser = new Parser(text);
         parser.SkipWhitespace();
-        var node = parser.ParseValue();
+        var node = parser.ParseValue(depth);
         parser.SkipWhitespace();
         if (parser.Position != text.Length)
             throw new FormatException($"unexpected trailing data at {parser.Position}");
@@ -157,8 +177,11 @@ public static class FsJson
 
         private FormatException Error(string message) => new($"{message} at {Position}");
 
-        public JsonNode ParseValue()
+        public JsonNode ParseValue(int depth)
         {
+            // Both the parser and graph visitors recurse. Reject pathological inputs before exhausting the IDE stack.
+            if (depth > MaxDepth)
+                throw Error("JSON nesting limit exceeded");
             if (Position >= myText.Length)
                 throw Error("unexpected end of JSON");
 
@@ -167,10 +190,10 @@ public static class FsJson
             switch (myText[Position])
             {
                 case '{':
-                    node = ParseObject();
+                    node = ParseObject(depth);
                     break;
                 case '[':
-                    node = ParseArray();
+                    node = ParseArray(depth);
                     break;
                 case '"':
                     node = new JsonString(ParseString());
@@ -180,7 +203,11 @@ public static class FsJson
                         Position++;
                     if (Position == start)
                         throw Error("unexpected character");
-                    node = new JsonLiteral(myText.Substring(start, Position - start));
+                    var raw = myText.Substring(start, Position - start);
+                    if (raw is not ("true" or "false" or "null" or "NaN" or "Infinity" or "-Infinity") &&
+                        !ourNumber.IsMatch(raw))
+                        throw Error("invalid literal");
+                    node = new JsonLiteral(raw);
                     break;
             }
 
@@ -189,7 +216,7 @@ public static class FsJson
             return node;
         }
 
-        private JsonObject ParseObject()
+        private JsonObject ParseObject(int depth)
         {
             var obj = new JsonObject();
             Position++;
@@ -209,7 +236,7 @@ public static class FsJson
                 SkipWhitespace();
                 Expect(':');
                 SkipWhitespace();
-                obj.Members.Add(new KeyValuePair<string, JsonNode>(key, ParseValue()));
+                obj.Members.Add(new KeyValuePair<string, JsonNode>(key, ParseValue(depth + 1)));
                 SkipWhitespace();
                 if (Peek() == ',')
                 {
@@ -222,7 +249,7 @@ public static class FsJson
             }
         }
 
-        private JsonArray ParseArray()
+        private JsonArray ParseArray(int depth)
         {
             var arr = new JsonArray();
             Position++;
@@ -236,7 +263,7 @@ public static class FsJson
             while (true)
             {
                 SkipWhitespace();
-                arr.Items.Add(ParseValue());
+                arr.Items.Add(ParseValue(depth + 1));
                 SkipWhitespace();
                 if (Peek() == ',')
                 {
@@ -294,7 +321,7 @@ public static class FsJson
                     case 'u':
                         if (Position + 4 > myText.Length)
                             throw Error("bad unicode escape");
-                        sb.Append((char)int.Parse(myText.Substring(Position, 4), NumberStyles.HexNumber,
+                        sb.Append((char)int.Parse(myText.Substring(Position, 4), NumberStyles.AllowHexSpecifier,
                             CultureInfo.InvariantCulture));
                         Position += 4;
                         break;

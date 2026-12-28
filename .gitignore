@@ -28,3 +28,6 @@ _dotTrace*
 /testData/project/Temp/
 /testData/project/UserSettings/
 /testData/project/Packages/
+
+# Local Beads process lock
+/.beads.gate.lock

@@ -11,11 +11,12 @@ public sealed class GraphSlot
     public const string AssetGraphKey = "_serializedGraph";
     public const string BoundGraphKey = "_boundGraphSerialization";
 
-    internal GraphSlot(string graphKey, int docStart, int docEnd, string? owner, string? anchor)
+    internal GraphSlot(string graphKey, int docStart, int docEnd, int line, string? owner, string? anchor)
     {
         GraphKey = graphKey;
         DocStart = docStart;
         DocEnd = docEnd;
+        Line = line;
         Owner = owner;
         Anchor = anchor;
     }
@@ -23,6 +24,7 @@ public sealed class GraphSlot
     public string GraphKey { get; }
     public int DocStart { get; }
     public int DocEnd { get; }
+    internal int Line { get; }
 
     /// <summary>GameObject name of the owner component (bound graphs only); disambiguated with <c>#anchor</c>.</summary>
     public string? Owner { get; internal set; }
@@ -33,7 +35,7 @@ public sealed class GraphSlot
     public bool IsBound => GraphKey == BoundGraphKey;
 
     /// <summary><c>Owner</c> or the document anchor.</summary>
-    public string? OwnerLabel => IsBound ? Owner ?? Anchor : null;
+    public string? OwnerLabel => IsBound ? Owner ?? Anchor ?? "?" : null;
 }
 
 /// <summary>
@@ -51,14 +53,17 @@ public sealed class UnityYamlFile
     public UnityYamlFile(string text)
     {
         myText = text;
-        Newline = text.IndexOf("\r\n", 0, Math.Min(text.Length, 4096), StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
-        Lines = text.Split(new[] { Newline }, StringSplitOptions.None);
+        var firstBreak = text.IndexOf('\n');
+        Newline = firstBreak > 0 && text[firstBreak - 1] == '\r' ? "\r\n" : "\n";
+        Lines = text.Split('\n');
         var offsets = new int[Lines.Length];
         var offset = 0;
         for (var i = 0; i < Lines.Length; i++)
         {
             offsets[i] = offset;
-            offset += Lines[i].Length + Newline.Length;
+            offset += Lines[i].Length + 1;
+            if (Lines[i].EndsWith("\r", StringComparison.Ordinal))
+                Lines[i] = Lines[i].Substring(0, Lines[i].Length - 1);
         }
 
         LineOffsets = offsets;
@@ -76,9 +81,10 @@ public sealed class UnityYamlFile
         var starts = new List<(int Line, string Class, string FileId)>();
         for (var i = 0; i < Lines.Length; i++)
         {
-            if (!Lines[i].StartsWith("--- !u!", StringComparison.Ordinal))
+            var line = i == 0 ? Lines[i].TrimStart('\uFEFF') : Lines[i];
+            if (!line.StartsWith("--- !u!", StringComparison.Ordinal))
                 continue;
-            var m = ourDocumentHeader.Match(Lines[i]);
+            var m = ourDocumentHeader.Match(line);
             if (m.Success)
                 starts.Add((i, m.Groups[1].Value, m.Groups[2].Value));
         }
@@ -118,16 +124,38 @@ public sealed class UnityYamlFile
             if (cls != "1")
                 continue;
             var name = ValueOf(s, e, "m_Name");
-            if (name != null)
-                gameObjectNames[fid] = name;
+            if (string.IsNullOrEmpty(name))
+                continue;
+            if (name![0] is '\'' or '"')
+            {
+                try
+                {
+                    name = YamlScalar.Find(Lines, "m_Name", s, e)?.Value ?? name;
+                }
+                catch (FormatException)
+                {
+                    // An invalid display name must not prevent indexing the associated graph.
+                    continue;
+                }
+            }
+            gameObjectNames[fid] = name;
         }
 
         foreach (var (s, e, _, fid) in docs)
         {
-            foreach (var key in new[] { GraphSlot.AssetGraphKey, GraphSlot.BoundGraphKey })
+            for (var line = s; line < e; line++)
             {
-                var span = YamlScalar.Find(Lines, key, s, e);
-                if (span == null || span.Style == ScalarStyle.Empty)
+                var text = Lines[line];
+                var key = GraphSlot.AssetGraphKey;
+                if (!YamlScalar.TryLocate(text, key, out _, out var start))
+                {
+                    key = GraphSlot.BoundGraphKey;
+                    if (!YamlScalar.TryLocate(text, key, out _, out start))
+                        continue;
+                }
+
+                if (start == text.Length || text[start] == '#' ||
+                    text.Length - start == 2 && text.Substring(start) is "''" or "\"\"")
                     continue;
 
                 string? owner = null;
@@ -139,12 +167,12 @@ public sealed class UnityYamlFile
                         gameObjectNames.TryGetValue(m.Groups[1].Value, out owner);
                 }
 
-                result.Add(new GraphSlot(key, s, e, owner, fid.Length > 0 ? fid : null));
+                result.Add(new GraphSlot(key, s, e, line, owner, fid.Length > 0 ? fid : null));
             }
         }
 
-        var duplicates = result.Where(x => x.Owner != null).GroupBy(x => x.Owner).Where(g => g.Count() > 1)
-            .Select(g => g.Key).ToList();
+        var duplicates = new HashSet<string?>(result.Where(x => x.Owner != null).GroupBy(x => x.Owner).Where(g => g.Count() > 1)
+            .Select(g => g.Key));
         foreach (var slot in result)
         {
             if (slot.Owner != null && duplicates.Contains(slot.Owner))
@@ -155,7 +183,7 @@ public sealed class UnityYamlFile
     }
 
     public ScalarSpan ReadScalar(GraphSlot slot) =>
-        YamlScalar.Find(Lines, slot.GraphKey, slot.DocStart, slot.DocEnd, LineOffsets)
+        YamlScalar.Find(Lines, slot.GraphKey, slot.Line, slot.DocEnd, LineOffsets)
         ?? throw new FormatException($"{slot.GraphKey} not found");
 
     /// <summary><c>_graphSource._version</c> (or <c>_boundGraphSource._version</c>), if present.</summary>
@@ -172,15 +200,20 @@ public sealed class UnityYamlFile
         return null;
     }
 
-    /// <summary>Absolute character range of the scalar lines (without the trailing newline).</summary>
+    /// <summary>Absolute range of the scalar lines, excluding trailing comments and newline.</summary>
     public (int Start, int End) Range(ScalarSpan span)
     {
         var start = LineOffsets[span.StartLine];
         var last = span.EndLine - 1;
-        return (start, LineOffsets[last] + Lines[last].Length);
+        return (start, LineOffsets[last] + (span.EndColumn ?? Lines[last].Length));
     }
 
     /// <summary>Text that replaces <see cref="Range"/> of <paramref name="span"/> when the graph JSON becomes <paramref name="json"/>.</summary>
-    public string EncodeScalar(ScalarSpan span, string json) =>
-        string.Join(Newline, YamlScalar.Encode(span.Key, span.KeyIndent, json));
+    public string EncodeScalar(ScalarSpan span, string json)
+    {
+        var line = span.StartLine;
+        var newline = line + 1 == Lines.Length ? Newline :
+            LineOffsets[line + 1] - LineOffsets[line] - Lines[line].Length == 2 ? "\r\n" : "\n";
+        return string.Join(newline, YamlScalar.Encode(span.Key, span.KeyIndent, json));
+    }
 }

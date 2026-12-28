@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using JetBrains.Application.Progress;
 using JetBrains.DocumentManagers.Transactions;
@@ -11,7 +10,6 @@ using JetBrains.ReSharper.Psi;
 using JetBrains.ReSharper.Psi.CSharp;
 using JetBrains.ReSharper.Psi.CSharp.Tree;
 using JetBrains.ReSharper.Psi.Tree;
-using JetBrains.ReSharper.Resources.Shell;
 using JetBrains.TextControl;
 using JetBrains.Util;
 using JetBrains.Util.Logging;
@@ -124,38 +122,12 @@ public class UpdateMovedGraphTypeFix : QuickFixBase
                                                                         IProjectModelTransactionCookie cookie,
                                                                         IProgressIndicator progress)
     {
-        var cache = solution.GetComponent<NodeCanvasGraphCache>();
-        var rewrite = NodeCanvasAtomicRename.TypeNames(GraphRewriter.RenameType(myWarning.OldName, myWarning.NewName));
-        var changed = 0;
-        foreach (var file in NodeCanvasAtomicRename.FilesContaining(cache, myWarning.OldName))
-        {
-            var document = file.Document;
-            var text = document.GetText();
-            List<TextEdit> edits;
-            try
-            {
-                edits = GraphRewriter.ComputeJsonEdits(text, rewrite);
-            }
-            catch (FormatException e)
-            {
-                ourLogger.Warn($"NodeCanvas: cannot rewrite {file.GetLocation()}: {e.Message}");
-                continue;
-            }
+        var resolver = solution.GetComponent<NodeCanvasUsageResolver>();
+        // The warning may still be visible after a rename, undo, or a newly loaded assembly.
+        if (!myWarning.IsValid() || resolver.TypeExists(myWarning.OldName) || !resolver.TypeExists(myWarning.NewName))
+            return null;
 
-            // from the end, so earlier offsets stay valid
-            using (WriteLockCookie.Create())
-            {
-                foreach (var edit in edits.OrderByDescending(e => e.Start))
-                {
-                    var trimmed = edit.Trim(text);
-                    document.ReplaceText(new TextRange(trimmed.Start, trimmed.End), trimmed.NewText);
-                }
-            }
-
-            if (edits.Count > 0)
-                changed++;
-        }
-
+        var changed = solution.GetComponent<GraphEditService>().UpdateMovedType(myWarning.OldName, myWarning.NewName);
         ourLogger.Verbose($"NodeCanvas: {myWarning.OldName} -> {myWarning.NewName} in {changed} file(s)");
         if (changed > 0)
             solution.GetComponent<GraphDocumentSaver>().RequestSaveAll("moved type");

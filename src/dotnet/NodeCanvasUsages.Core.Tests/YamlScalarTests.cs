@@ -133,4 +133,41 @@ public class YamlScalarTests
         Assert.That(text[span.Map[0]], Is.EqualTo('a'));
         Assert.That(text[span.Map[4]], Is.EqualTo('d'));
     }
+
+    [TestCase("a\r\nb")]
+    [TestCase("\u0085\u2028\u2029")]
+    [TestCase("a\0b")]
+    [TestCase("\u001b")]
+    public void NonPrintableValuesAreSafelyEscaped(string value)
+    {
+        var lines = YamlScalar.Encode("k", 2, value);
+        var decoded = YamlScalar.Find(lines, "k")!;
+        Assert.That(decoded.Style, Is.EqualTo(ScalarStyle.DoubleQuoted));
+        Assert.That(decoded.Value, Is.EqualTo(value));
+        Assert.That(lines.Single().Any(char.IsControl), Is.False);
+    }
+
+    [Test]
+    public void UnicodeSupplementaryCharactersCountAsOneColumn()
+    {
+        var value = new string('a', 72) + "😀 b";
+        Assert.That(YamlScalar.EncodeSingle("k", 2, value), Is.EqualTo(new[] { "  k: '" + value + "'" }));
+    }
+
+    [Test]
+    public void GeneratedScalarsRoundTripAndKeepOffsetsInBounds()
+    {
+        var random = new System.Random(123);
+        var alphabet = new[] { "a", "字", "🌲", "'", "\\", "\"", " ", "  ", "\n", "\t", "\r", "\u0085" };
+        for (var i = 0; i < 400; i++)
+        {
+            var value = string.Concat(Enumerable.Range(0, random.Next(200)).Select(_ => alphabet[random.Next(alphabet.Length)]));
+            var text = string.Join(i % 2 == 0 ? "\n" : "\r\n", YamlScalar.Encode("_serializedGraph", 2, value));
+            var file = new UnityYamlFile(text);
+            var scalar = YamlScalar.Find(file.Lines, "_serializedGraph", lineOffsets: file.LineOffsets)!;
+            Assert.That(scalar.Value, Is.EqualTo(value));
+            Assert.That(scalar.Map.Length, Is.EqualTo(value.Length));
+            Assert.That(scalar.Map.All(pos => pos >= 0 && pos < text.Length), Is.True);
+        }
+    }
 }

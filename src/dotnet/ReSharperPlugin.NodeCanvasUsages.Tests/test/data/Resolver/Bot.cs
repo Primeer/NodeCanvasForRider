@@ -23,6 +23,13 @@ namespace Demo.Game
         public bool IsAlive() { return true; }
     }
 
+    public class Container<T>
+    {
+        public void Store(T item) { }
+    }
+
+    public class Derived : Container<Bot> { }
+
     public class Bot : Pawn
     {
         public class Sensor
@@ -31,6 +38,12 @@ namespace Demo.Game
         }
 
         public float speed;
+        public string get_status;
+
+        public void Send<T>(T item) { }
+        public void Send(Unit item) { }
+        public void UpdateRef(ref Unit unit) { }
+        public void Matrix(Unit[,] items) { }
 
         public bool IsDead { get; private set; }
         public float Stamina => 1f;

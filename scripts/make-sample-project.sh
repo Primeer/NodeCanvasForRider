@@ -16,14 +16,22 @@ if [[ -z "$managed" ]]; then
     [[ -f "$dir/UnityEngine.dll" ]] && managed="$dir"
   done
 fi
-if [[ -z "$managed" ]]; then
+if [[ ! -f "$managed/UnityEngine.dll" ]]; then
   echo "UnityEngine.dll not found; set UNITY_MANAGED to the editor's Managed folder" >&2
   exit 1
 fi
 
-rm -rf "$target"
-mkdir -p "$target"
-cp -R "$root/testData/project/." "$target/"
+# The target is caller-supplied. Never delete a directory or overwrite a previous manual test session.
+if [[ -L "$target" || -e "$target" && ! -d "$target" ]]; then
+  echo "Expected a new or empty directory: $target" >&2
+  exit 1
+fi
+mkdir -p -- "$target"
+if [[ -n "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+  echo "Directory is not empty: $target. Pass a new target directory." >&2
+  exit 1
+fi
+cp -rf "$root/testData/project/." "$target/"
 mkdir -p "$target/Library"
 
 # Force Text serialization, as asset indexing in the Unity plugin expects

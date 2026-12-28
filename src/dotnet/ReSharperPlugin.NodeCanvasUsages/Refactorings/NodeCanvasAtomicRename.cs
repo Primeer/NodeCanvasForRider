@@ -41,15 +41,20 @@ public class NodeCanvasAtomicRenameFactory : IAtomicRenameFactory
 
         switch (declaredElement)
         {
+            // The property owns both accessor references. Its generated methods are not separate graph targets.
+            case IAccessor:
+            case ITypeParameter:
+                return false;
             case ITypeElement:
             case INamespace:
-                return cache.GraphFiles().Count > 0;
+                return cache.HasTypes || solution.GetComponent<DeferredCacheController>().IsProcessingFiles();
             default:
                 var member = NodeCanvasUsageResolver.Normalize(declaredElement);
-                if (member == null || !cache.HasMemberName(member.ShortName))
+                if (member == null)
                     return false;
                 // while assets are still being indexed the count is not final; let PrepareToRename decide
                 return solution.GetComponent<DeferredCacheController>().IsProcessingFiles() ||
+                       cache.HasMemberName(member.ShortName) &&
                        solution.GetComponent<NodeCanvasUsageResolver>().CountUsages(member, includeBound: true) > 0;
         }
     }
@@ -86,7 +91,8 @@ public class NodeCanvasAtomicRename : AtomicRenameBase
         mySolution = solution;
         myPointer = declaredElement.CreateElementPointer();
         OldName = declaredElement.ShortName;
-        NewName = newName;
+        // C# may escape keywords in source. Reflection stores the identifier without the verbatim prefix.
+        NewName = newName.TrimStart('@');
     }
 
     public override string NewName { get; }
@@ -106,54 +112,36 @@ public class NodeCanvasAtomicRename : AtomicRenameBase
         var batch = ourBatches.GetValue(executer, _ => new Batch());
         if (batch.Applied)
             batch.Reset(); // the refactoring runs again
-        batch.Plans.RemoveAll(p => p.Owner == this);
+        var previous = batch.Plans.Find(p => p.Owner == this);
+        var affected = previous == null ? new HashSet<IPsiSourceFile>() : new HashSet<IPsiSourceFile>(previous.Files);
+        if (previous != null)
+            batch.Plans.Remove(previous);
 
         var element = myPointer.FindDeclaredElement();
-        if (element == null)
-            return;
-        var plan = CreatePlan(element);
-        if (plan == null)
-            return;
-        batch.Plans.Add(plan);
+        var service = mySolution.GetComponent<GraphEditService>();
+        if (element != null && CreatePlan(element, service) is { } plan)
+        {
+            batch.Plans.Add(plan);
+            affected.UnionWith(plan.Files);
+        }
 
-        // only this plan's files change; recompute them with every plan of the refactoring that touches them
-        pi.Start(plan.Files.Count);
-        foreach (var file in plan.Files)
+        // A repeated preparation may have fewer files than before. Drop or recompute the old occurrences too.
+        if (affected.Count == 0)
+            return;
+        pi.Start(affected.Count);
+        foreach (var file in affected)
         {
             Interruption.Current.CheckAndThrow();
             using var _ = pi.CreateSubProgress(1);
-            var rewrite = GraphRewriter.ComposeJson(batch.Plans.Where(p => p.Files.Contains(file)).Select(p => p.RewriteJson));
-            batch.Occurrences[file] = ComputeOccurrences(file, rewrite);
+            var renames = batch.Plans.Where(p => p.Files.Contains(file)).Select(p => p.Change).ToList();
+            if (renames.Count == 0)
+                batch.Occurrences.Remove(file);
+            else
+                batch.Occurrences[file] = service.Preview(file, renames);
         }
 
-        ourLogger.Verbose("NodeCanvas rename {0} -> {1}: {2} graph scalar(s) in {3} file(s)", OldName, NewName,
-            plan.Files.Sum(f => batch.Occurrences[f].Count), plan.Files.Count(f => batch.Occurrences[f].Count > 0));
-    }
-
-    private List<GraphTextOccurrence> ComputeOccurrences(IPsiSourceFile file, Func<string, string?> rewrite)
-    {
-        var result = new List<GraphTextOccurrence>();
-        var document = file.Document;
-        var text = document.GetText();
-        List<TextEdit> edits;
-        try
-        {
-            edits = GraphRewriter.ComputeJsonEdits(text, rewrite);
-        }
-        catch (FormatException e)
-        {
-            ourLogger.Warn(e, $"NodeCanvas rename: cannot rewrite {file.GetLocation()}");
-            return result;
-        }
-
-        foreach (var edit in edits)
-        {
-            var trimmed = edit.Trim(text);
-            result.Add(new GraphTextOccurrence(mySolution, file, document, new TextRange(trimmed.Start, trimmed.End),
-                text.Substring(trimmed.Start, trimmed.End - trimmed.Start), trimmed.NewText));
-        }
-
-        return result;
+        ourLogger.Verbose("NodeCanvas rename {0} -> {1}: {2} graph scalar(s) in batch", OldName, NewName,
+            batch.Occurrences.Values.Sum(o => o.Count));
     }
 
     public override void Rename(IRenameRefactoring executer, IProgressIndicator pi, bool hasConflictsWithDeclarations,
@@ -176,16 +164,16 @@ public class NodeCanvasAtomicRename : AtomicRenameBase
 
     private sealed class Plan
     {
-        public Plan(NodeCanvasAtomicRename owner, IReadOnlyList<IPsiSourceFile> files, Func<string, string?> rewriteJson)
+        public Plan(NodeCanvasAtomicRename owner, IReadOnlyList<IPsiSourceFile> files, GraphRename change)
         {
             Owner = owner;
             Files = new HashSet<IPsiSourceFile>(files);
-            RewriteJson = rewriteJson;
+            Change = change;
         }
 
         public NodeCanvasAtomicRename Owner { get; }
         public HashSet<IPsiSourceFile> Files { get; }
-        public Func<string, string?> RewriteJson { get; }
+        public GraphRename Change { get; }
     }
 
     /// <summary>The graph rewrites of all NodeCanvas renames of one refactoring.</summary>
@@ -203,23 +191,24 @@ public class NodeCanvasAtomicRename : AtomicRenameBase
         }
     }
 
-    private Plan? CreatePlan(IDeclaredElement element)
+    private Plan? CreatePlan(IDeclaredElement element, GraphEditService service)
     {
-        var cache = mySolution.GetComponent<NodeCanvasGraphCache>();
         switch (element)
         {
             case ITypeElement type:
             {
                 var oldName = type.GetClrName().FullName;
-                var newName = RenamedClrName(oldName, NewName);
-                return new Plan(this, FilesContaining(cache, oldName), TypeNames(GraphRewriter.RenameType(oldName, newName)));
+                var newName = ClrTypeNames.RenameShortName(oldName, NewName);
+                var change = GraphRename.Type(oldName, newName);
+                return new Plan(this, service.Candidates(change), change);
             }
             case INamespace ns:
             {
                 var oldName = ns.QualifiedName;
                 var dot = oldName.LastIndexOf('.');
                 var newName = dot < 0 ? NewName : oldName.Substring(0, dot + 1) + NewName;
-                return new Plan(this, FilesContaining(cache, oldName), TypeNames(GraphRewriter.RenameNamespace(oldName, newName)));
+                var change = GraphRename.Type(oldName, newName, isNamespace: true);
+                return new Plan(this, service.Candidates(change), change);
             }
             default:
             {
@@ -230,30 +219,10 @@ public class NodeCanvasAtomicRename : AtomicRenameBase
                 var usages = mySolution.GetComponent<NodeCanvasUsageResolver>().FindUsages(member, includeBound: true);
                 if (usages.Count == 0)
                     return null;
-                var targets = new HashSet<(string, string, string)>(usages.Select(u =>
-                    (u.Usage.TypeName, u.Usage.MemberName, u.Usage.ParamsInfo ?? "")));
-                var newName = NewName;
                 return new Plan(this, usages.Select(u => u.SourceFile).Distinct().ToList(),
-                    json => GraphRewriter.RenameReferences(json,
-                        r => targets.Contains((r.TypeName, r.MemberName, r.ParamsInfo ?? "")), newName));
+                    GraphRename.Members(usages.Select(u => u.Usage), NewName));
             }
         }
-    }
-
-    /// <summary>A JSON rewrite of the graphs' type names only (never node names, text or assembly names).</summary>
-    internal static Func<string, string?> TypeNames(Func<string, string> rewrite) =>
-        json => GraphRewriter.RewriteTypeNames(json, rewrite);
-
-    internal static IReadOnlyList<IPsiSourceFile> FilesContaining(NodeCanvasGraphCache cache, string name) =>
-        cache.GraphFiles().Where(f => f.Document.GetText().IndexOf(name, StringComparison.Ordinal) >= 0).ToList();
-
-    /// <summary><c>Ns.Outer+Old`1</c> renamed to <c>New</c> → <c>Ns.Outer+New`1</c>.</summary>
-    public static string RenamedClrName(string clrName, string newShortName)
-    {
-        var start = clrName.LastIndexOfAny(new[] { '.', '+' }) + 1;
-        var tick = clrName.IndexOf('`', start);
-        var suffix = tick < 0 ? "" : clrName.Substring(tick);
-        return clrName.Substring(0, start) + newShortName + suffix;
     }
 }
 

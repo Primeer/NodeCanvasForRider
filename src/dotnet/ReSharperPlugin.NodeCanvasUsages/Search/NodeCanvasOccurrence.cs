@@ -111,7 +111,7 @@ public class NodeCanvasOccurrencePresenter : IOccurrencePresenter
             return false;
         var usage = o.Usage;
         var text = new RichText(usage.Presentation);
-        var detail = $"  {usage.Kind.ToString().ToLowerInvariant()} {usage.TypeName.Substring(usage.TypeName.LastIndexOfAny(new[] { '.', '+' }) + 1)}.{usage.MemberName}";
+        var detail = $"  {usage.Kind.ToString().ToLowerInvariant()} {GraphScanner.ClrShortName(usage.DeclaringTypeName)}.{usage.MemberName}";
         if (usage.Agent != null)
             detail += $" @{usage.Agent}";
         if (usage.MissingType != null)

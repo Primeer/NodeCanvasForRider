@@ -13,24 +13,21 @@ namespace ReSharperPlugin.NodeCanvasUsages.Index;
 /// <summary>
 /// Tells whether the solution uses NodeCanvas (its <c>NodeCanvas.Framework.Graph</c> type is visible either as
 /// source or as a referenced assembly). Without it the plugin does no work at all.
-/// A negative answer is only trusted once the PSI caches are built; it is re-checked whenever they become idle
-/// and at most every 30 seconds otherwise.
+/// Re-check both answers when PSI becomes idle: the package may be installed or removed in an open solution.
 /// </summary>
 [SolutionComponent(Instantiation.DemandAnyThreadSafe)]
 public class NodeCanvasDetector
 {
     public const string GraphTypeName = "NodeCanvas.Framework.Graph";
 
-    private static readonly TimeSpan ourNegativeRecheck = TimeSpan.FromSeconds(30);
+    private enum State { Unknown, Absent, Present }
 
     private readonly ISolution mySolution;
     private readonly IShellLocks myLocks;
     private readonly IPsiCachesState myCachesState;
     private readonly ILogger myLogger;
     private readonly object myLock = new();
-    private volatile bool myFound;
-    private bool myReportedMissing;
-    private DateTime myLastCheck = DateTime.MinValue;
+    private volatile State myState;
 
     public NodeCanvasDetector(Lifetime lifetime, ISolution solution, IShellLocks locks, IPsiCachesState cachesState,
                               ILogger logger)
@@ -42,62 +39,51 @@ public class NodeCanvasDetector
 
         cachesState.IsIdle.Change.Advise(lifetime, args =>
         {
-            if (args.HasNew && args.New && !myFound)
-                locks.ExecuteOrQueueReadLockEx(lifetime, "NodeCanvas detection", () => Check(force: true));
+            if (args.HasNew && args.New)
+                locks.ExecuteOrQueueReadLockEx(lifetime, "NodeCanvas detection", () => CheckUnderLock(refresh: true));
         });
     }
 
-    /// <summary>Raised when NodeCanvas is found after it had been reported missing.</summary>
-    public event Action? Appeared;
+    public event Action? AvailabilityChanged;
 
-    public bool IsNodeCanvasProject => myFound || Check(force: false);
-
-    private bool Check(bool force)
+    public bool IsNodeCanvasProject
     {
-        if (myFound)
-            return true;
-
-        // until the caches are built a missing type means nothing; say "no" without remembering it
-        var cachesReady = myCachesState.IsInitialUpdateFinished.Value;
-        lock (myLock)
+        get
         {
-            if (!force && cachesReady && DateTime.UtcNow - myLastCheck < ourNegativeRecheck)
-            {
-                myReportedMissing = true;
-                return false;
-            }
-
-            if (cachesReady)
-                myLastCheck = DateTime.UtcNow;
+            var state = myState;
+            if (state != State.Unknown)
+                return state == State.Present;
+            if (myLocks.IsReadAccessAllowed())
+                return CheckUnderLock(refresh: false);
+            using (ReadLockCookie.Create())
+                return CheckUnderLock(refresh: false);
         }
-
-        if (!Lookup())
-        {
-            lock (myLock)
-                myReportedMissing = true;
-            myLogger.Verbose("NodeCanvas: {0} not found (caches ready: {1})", GraphTypeName, cachesReady);
-            return false;
-        }
-
-        bool notify;
-        lock (myLock)
-        {
-            myFound = true;
-            notify = myReportedMissing;
-        }
-
-        myLogger.Info("NodeCanvas: found {0}, graph indexing is active", GraphTypeName);
-        if (notify)
-            Appeared?.Invoke();
-        return true;
     }
 
-    private bool Lookup()
+    private bool CheckUnderLock(bool refresh)
     {
-        if (myLocks.IsReadAccessAllowed())
-            return LookupUnderLock();
-        using (ReadLockCookie.Create())
-            return LookupUnderLock();
+        State previous;
+        State current;
+        lock (myLock)
+        {
+            previous = myState;
+            if (!refresh && previous != State.Unknown)
+                return previous == State.Present;
+
+            current = LookupUnderLock() ? State.Present : State.Absent;
+            // An incomplete PSI update must never evict a known good index.
+            if (current == State.Absent && previous == State.Present && !myCachesState.IsIdle.Value)
+                return true;
+            myState = current;
+        }
+
+        if (previous != current)
+        {
+            myLogger.Verbose("NodeCanvas detection: {0} -> {1}", previous, current);
+            if (previous != State.Unknown)
+                AvailabilityChanged?.Invoke();
+        }
+        return current == State.Present;
     }
 
     private bool LookupUnderLock()

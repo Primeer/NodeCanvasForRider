@@ -1,189 +1,65 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text.RegularExpressions;
 using NodeCanvasUsages.Core.Json;
 using NodeCanvasUsages.Core.Yaml;
 
 namespace NodeCanvasUsages.Core.Model;
 
-/// <summary>Finds every <c>_baseInfo</c> member reference in the NodeCanvas graphs of one Unity YAML file.</summary>
+/// <summary>Finds reflection tasks and blackboard bindings in the NodeCanvas graphs of one Unity YAML file.</summary>
 public static class GraphScanner
 {
     public const string Marker = "_baseInfo";
+    public const string PropertyPathKey = "_propertyPath";
 
-    public static List<GraphUsage> Scan(string text, string path, Action<Exception>? onError = null)
+    private static readonly HashSet<string> ourTypeKeys = new(StringComparer.Ordinal)
+        { "$type", "_type", "_missingType", Marker, "_paramsInfo", "_genericArgumentsInfo", PropertyPathKey };
+
+    public static bool IsTypeKey(string key) => ourTypeKeys.Contains(key);
+
+    public static List<GraphUsage> Scan(string text, string path, Action<Exception>? onError = null) =>
+        new(ScanFile(text, path, onError).Usages);
+
+    public static List<string> ScanTypeNames(string text, string path, Action<Exception>? onError = null) =>
+        new(ScanFile(text, path, onError).TypeNames);
+
+    /// <summary>One scalar decode and one FullSerializer traversal per graph, including nested recovery states.</summary>
+    public static GraphFileData ScanFile(string text, string path, Action<Exception>? onError = null)
     {
-        var result = new List<GraphUsage>();
-        if (text.IndexOf(Marker, StringComparison.Ordinal) < 0)
-            return result;
+        if (!MarkerScanner.ContainsGraph(text))
+            return GraphFileData.Empty;
 
         var file = new UnityYamlFile(text);
+        if (file.Slots.Count == 0)
+            return GraphFileData.Empty;
+
+        var usages = new List<GraphUsage>();
+        var names = new SortedSet<string>(StringComparer.Ordinal);
         var stem = Path.GetFileNameWithoutExtension(path);
         foreach (var slot in file.Slots)
         {
             try
             {
                 var span = file.ReadScalar(slot);
-                if (span.Value.IndexOf(Marker, StringComparison.Ordinal) < 0)
+                if (string.IsNullOrWhiteSpace(span.Value))
                     continue;
-                var root = FsJson.Parse(span.Value) as JsonObject;
-                if (root == null)
-                    continue;
+                var root = FsJson.Parse(span.Value);
+                var graph = root as JsonObject;
                 var graphName = slot.IsBound ? $"{stem}:{slot.OwnerLabel}" : stem;
-                new Walker(result, graphName, GraphKindOf(root.GetString("type")), slot.OwnerLabel, root,
-                    p => p < span.Map.Length ? span.Map[p] : span.Map.Length > 0 ? span.Map[span.Map.Length - 1] : 0)
-                    .WalkGraph();
-            }
-            catch (Exception e) when (e is FormatException or ArgumentException)
-            {
-                onError?.Invoke(new FormatException($"{path}: {slot.GraphKey}: {e.Message}", e));
-            }
-        }
-
-        return result;
-    }
-
-    /// <summary>
-    /// Keys whose string values hold CLR type names (as FullSerializer and NodeCanvas write them);
-    /// <c>_propertyPath</c> of a bound variable is <c>Type.member</c>.
-    /// </summary>
-    private static readonly HashSet<string> ourTypeKeys = new(StringComparer.Ordinal)
-        { "$type", "_type", "_missingType", Marker, "_paramsInfo", PropertyPathKey };
-
-    private const string PropertyPathKey = "_propertyPath";
-
-    /// <summary>
-    /// <c>, Asm, Version=…, Culture=…, PublicKeyToken=…</c> (or just <c>, Asm</c>) after a type name, up to the closing
-    /// bracket of a generic argument or the next <c>|</c>: type names themselves never contain <c>", "</c>.
-    /// </summary>
-    private static readonly Regex ourAssemblyQualifier =
-        new(@", [^\[\]|]*", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    public static bool IsTypeKey(string key) => ourTypeKeys.Contains(key);
-
-    /// <summary>
-    /// The ranges <c>(Start, Length)</c> of <paramref name="value"/> (a string under a <see cref="IsTypeKey">type
-    /// key</see>) that hold type names: without assembly qualifiers, the member part of <c>_baseInfo</c> and the
-    /// member of <c>_propertyPath</c>.
-    /// </summary>
-    public static List<(int Start, int Length)> TypeNameRanges(string key, string value)
-    {
-        var parts = new List<(int Start, int Length)>();
-        if (key == Marker)
-        {
-            // Type|member|ReturnType
-            var start = 0;
-            for (var index = 0; start <= value.Length; index++)
-            {
-                var bar = value.IndexOf('|', start);
-                var end = bar < 0 ? value.Length : bar;
-                if (index != 1)
-                    parts.Add((start, end - start));
-                start = end + 1;
-            }
-        }
-        else if (key == PropertyPathKey)
-        {
-            var dot = value.LastIndexOf('.');
-            if (dot > 0)
-                parts.Add((0, dot));
-        }
-        else
-        {
-            parts.Add((0, value.Length));
-        }
-
-        var result = new List<(int Start, int Length)>();
-        foreach (var (start, length) in parts)
-        {
-            var pos = start;
-            foreach (Match m in ourAssemblyQualifier.Matches(value.Substring(start, length)))
-            {
-                result.Add((pos, start + m.Index - pos));
-                pos = start + m.Index + m.Length;
-            }
-
-            result.Add((pos, start + length - pos));
-        }
-
-        result.RemoveAll(r => r.Length == 0);
-        return result;
-    }
-
-    private static readonly char[] ourTypeSeparators = { '[', ']', ',', '|', '&', '*', ' ', '\t' };
-
-    private static readonly Regex ourTypeToken =
-        new(@"^[A-Za-z_]\w*(`\d+)?([.+][A-Za-z_]\w*(`\d+)?)*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    /// <summary>
-    /// Every CLR type name (without generic arguments or assembly; nested with <c>+</c>) that the graphs of one file
-    /// refer to: <c>$type</c>, <c>_type</c>, <c>_missingType</c>, the type parts of <c>_baseInfo</c>,
-    /// <c>_paramsInfo</c>, generic arguments of all of them, and the same inside <c>_recoveryState</c>.
-    /// </summary>
-    public static List<string> ScanTypeNames(string text, string path, Action<Exception>? onError = null)
-    {
-        var result = new SortedSet<string>(StringComparer.Ordinal);
-        var file = new UnityYamlFile(text);
-        foreach (var slot in file.Slots)
-        {
-            try
-            {
-                CollectTypeNames(FsJson.Parse(file.ReadScalar(slot).Value), result);
-            }
-            catch (Exception e) when (e is FormatException or ArgumentException)
-            {
-                onError?.Invoke(new FormatException($"{path}: {slot.GraphKey}: {e.Message}", e));
-            }
-        }
-
-        return new List<string>(result);
-    }
-
-    private static void CollectTypeNames(JsonNode node, ISet<string> result)
-    {
-        switch (node)
-        {
-            case JsonArray array:
-                foreach (var item in array.Items)
-                    CollectTypeNames(item, result);
-                break;
-            case JsonObject obj:
-                foreach (var m in obj.Members)
+                var scanner = new UsageCollector(usages, graphName, slot.OwnerLabel, graph);
+                new GraphTraversal(scanner.Add, name =>
                 {
-                    if (m.Value is not JsonString value)
-                    {
-                        CollectTypeNames(m.Value, result);
-                    }
-                    else if (m.Key == "_recoveryState")
-                    {
-                        if (value.Value.IndexOf('{') < 0)
-                            continue;
-                        try
-                        {
-                            CollectTypeNames(FsJson.Parse(value.Value), result);
-                        }
-                        catch (FormatException)
-                        {
-                            // a damaged recovery state is not ours to report
-                        }
-                    }
-                    else if (ourTypeKeys.Contains(m.Key))
-                    {
-                        foreach (var (start, length) in TypeNameRanges(m.Key, value.Value))
-                        {
-                            foreach (var token in value.Value.Substring(start, length)
-                                         .Split(ourTypeSeparators, StringSplitOptions.RemoveEmptyEntries))
-                            {
-                                if (ourTypeToken.IsMatch(token))
-                                    result.Add(token);
-                            }
-                        }
-                    }
-                }
-
-                break;
+                    names.Add(name);
+                    return null;
+                }).Visit(span.Value, root, span.Map);
+            }
+            catch (FormatException e)
+            {
+                onError?.Invoke(new FormatException($"{path}: {slot.GraphKey} at line {slot.Line + 1}: {e.Message}", e));
+            }
         }
+
+        return new GraphFileData(usages, new List<string>(names));
     }
 
     /// <summary><c>Ns.Outer+Inner`1</c> → <c>Inner`1</c>: the part a move to another namespace or scope keeps.</summary>
@@ -215,54 +91,62 @@ public static class GraphScanner
         return dot >= 0 ? t.Substring(dot + 1) : t;
     }
 
-    private sealed class Walker
+    private sealed class UsageCollector
     {
         private readonly List<GraphUsage> myResult;
         private readonly string myGraphName;
         private readonly GraphKind myGraphKind;
         private readonly string? myBoundOwner;
-        private readonly JsonObject myRoot;
-        private readonly Func<int, int> myOffset;
+        private readonly JsonObject? myRoot;
+        private Dictionary<JsonObject, Owner>? myOwners;
 
-        public Walker(List<GraphUsage> result, string graphName, GraphKind graphKind, string? boundOwner,
-                      JsonObject root, Func<int, int> offset)
+        public UsageCollector(List<GraphUsage> result, string graphName, string? boundOwner, JsonObject? root)
         {
             myResult = result;
             myGraphName = graphName;
-            myGraphKind = graphKind;
+            myGraphKind = GraphKindOf(root?.GetString("type"));
             myBoundOwner = boundOwner;
             myRoot = root;
-            myOffset = offset;
         }
 
-        public void WalkGraph()
+        private Dictionary<JsonObject, Owner> Owners()
         {
-            var nodes = myRoot["nodes"] as JsonArray;
-            var connections = myRoot["connections"] as JsonArray;
-            foreach (var member in myRoot.Members)
+            var owners = new Dictionary<JsonObject, Owner>();
+            var ids = new Dictionary<string, Owner>(StringComparer.Ordinal);
+            if (myRoot?["nodes"] is JsonArray nodes)
             {
-                if (member.Value == nodes && nodes != null)
+                for (var i = 0; i < nodes.Items.Count; i++)
                 {
-                    for (var i = 0; i < nodes.Items.Count; i++)
-                    {
-                        if (nodes.Items[i] is JsonObject node)
-                            Walk(node, new Owner(i, $"#{i}", NodeTitle(node)), new List<JsonObject>(), null, null);
-                    }
-                }
-                else if (member.Value == connections && connections != null)
-                {
-                    foreach (var item in connections.Items)
-                    {
-                        if (item is JsonObject connection)
-                            Walk(connection, ConnectionOwner(connection, nodes), new List<JsonObject>(), null, null);
-                    }
-                }
-                else
-                {
-                    Walk(member.Value, new Owner(-1, "graph", ShortTypeName(myRoot.GetString("type"))),
-                        new List<JsonObject>(), null, null);
+                    if (nodes.Items[i] is not JsonObject node)
+                        continue;
+                    owners[node] = new Owner(i, $"#{i}", NodeTitle(node));
+                    ids[node.GetString("$id") ?? i.ToString()] = owners[node];
                 }
             }
+
+            if (myRoot?["connections"] is JsonArray connections)
+            {
+                foreach (var item in connections.Items)
+                {
+                    if (item is not JsonObject connection)
+                        continue;
+                    var source = RefIndex(connection, "_sourceNode") ?? "?";
+                    var target = RefIndex(connection, "_targetNode") ?? "?";
+                    var title = ShortTypeName(connection.GetString("$type"));
+                    var index = -1;
+                    if (ids.TryGetValue(source, out var from))
+                    {
+                        index = from.NodeIndex;
+                        source = index.ToString();
+                        title += $" from {from.Title}";
+                    }
+                    if (ids.TryGetValue(target, out var to))
+                        target = to.NodeIndex.ToString();
+                    owners[connection] = new Owner(index, $"#{source}->#{target}", title);
+                }
+            }
+
+            return owners;
         }
 
         private static string NodeTitle(JsonObject node)
@@ -275,96 +159,35 @@ public static class GraphScanner
         private static string? RefIndex(JsonObject connection, string key) =>
             (connection[key] as JsonObject)?.GetString("$ref");
 
-        private static Owner ConnectionOwner(JsonObject connection, JsonArray? nodes)
+        public string? Add(GraphTraversal context, MemberRef reference)
         {
-            var source = RefIndex(connection, "_sourceNode") ?? "?";
-            var target = RefIndex(connection, "_targetNode") ?? "?";
-            var index = int.TryParse(source, out var s) ? s : -1;
-            var title = ShortTypeName(connection.GetString("$type"));
-            if (nodes != null && index >= 0 && index < nodes.Items.Count && nodes.Items[index] is JsonObject src)
-                title = $"{title} from {NodeTitle(src)}";
-            return new Owner(index, $"#{source}->#{target}", title);
-        }
-
-        /// <param name="ancestors">Objects enclosing <paramref name="node"/>, innermost last.</param>
-        private void Walk(JsonNode node, Owner owner, List<JsonObject> ancestors, string? missingType,
-                          int? fixedOffset)
-        {
-            switch (node)
-            {
-                case JsonArray arr:
-                    foreach (var item in arr.Items)
-                        Walk(item, owner, ancestors, missingType, fixedOffset);
-                    break;
-
-                case JsonObject obj:
-                    if (obj[Marker] is JsonString baseInfo)
-                        Add(obj, baseInfo, owner, ancestors, missingType, fixedOffset);
-
-                    if (obj["_recoveryState"] is JsonString recovery &&
-                        recovery.Value.IndexOf(Marker, StringComparison.Ordinal) >= 0)
-                    {
-                        JsonNode? inner = null;
-                        try
-                        {
-                            inner = FsJson.Parse(recovery.Value);
-                        }
-                        catch (FormatException)
-                        {
-                            // a damaged recovery state is not ours to report
-                        }
-
-                        if (inner != null)
-                        {
-                            Walk(inner, owner, new List<JsonObject>(ancestors) { obj },
-                                obj.GetString("_missingType") ?? missingType, fixedOffset ?? myOffset(recovery.Start));
-                        }
-                    }
-
-                    ancestors.Add(obj);
-                    foreach (var m in obj.Members)
-                        Walk(m.Value, owner, ancestors, missingType, fixedOffset);
-                    ancestors.RemoveAt(ancestors.Count - 1);
-                    break;
-            }
-        }
-
-        private void Add(JsonObject holder, JsonString baseInfo, Owner owner, List<JsonObject> ancestors,
-                         string? missingType, int? fixedOffset)
-        {
-            var parts = baseInfo.Value.Split('|');
-            if (parts.Length < 2 || parts[0].Length == 0 || parts[1].Length == 0)
-                return;
-
+            myOwners ??= Owners();
+            var ancestors = context.Ancestors;
+            var owner = new Owner(-1, "graph", ShortTypeName(myRoot?.GetString("type")));
             JsonObject? task = null;
-            string? holderKey = null;
             for (var k = ancestors.Count - 1; k >= 0; k--)
             {
                 var candidate = ancestors[k];
-                if (holderKey == null)
-                {
-                    foreach (var m in candidate.Members)
-                    {
-                        if (m.Value == holder)
-                            holderKey = m.Key;
-                    }
-                }
-
-                if (candidate.GetString("$type") != null)
-                {
+                if (task == null && k < ancestors.Count - 1 && candidate.GetString("$type") != null)
                     task = candidate;
+                if (myOwners.TryGetValue(candidate, out var found))
+                {
+                    owner = found;
                     break;
                 }
             }
 
             var taskType = task?.GetString("$type") ?? "";
             var shortTask = ShortTypeName(taskType);
-            var member = parts[1];
-            var isField = holderKey == "field" || holder["_paramsInfo"] == null && parts.Length == 2;
-
+            var member = reference.MemberName;
             UsageKind kind;
             bool isWrite;
-            if (isField)
+            if (reference.IsBinding)
+            {
+                kind = UsageKind.Binding;
+                isWrite = false;
+            }
+            else if (reference.IsField)
             {
                 kind = UsageKind.Field;
                 isWrite = shortTask.StartsWith("Set", StringComparison.Ordinal);
@@ -385,10 +208,10 @@ public static class GraphScanner
             var agent = (task?["overrideAgent"] as JsonObject)?.GetString("_name");
             myResult.Add(new GraphUsage(
                 myGraphName, myGraphKind, myBoundOwner, owner.NodeIndex, owner.Label, owner.Title, kind,
-                parts[0], member, parts.Length > 2 ? parts[2] : null,
-                isField ? null : holder.GetString("_paramsInfo") ?? "",
-                string.IsNullOrEmpty(agent) ? null : agent, taskType, isWrite, missingType,
-                fixedOffset ?? myOffset(baseInfo.Start)));
+                reference.TypeName, member, reference.ReturnType, reference.ParamsInfo,
+                string.IsNullOrEmpty(agent) ? null : agent, taskType, isWrite, context.MissingType,
+                context.Offset, reference.GenericArgumentsInfo));
+            return null;
         }
 
         private readonly struct Owner

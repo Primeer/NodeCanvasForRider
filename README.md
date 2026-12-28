@@ -23,10 +23,11 @@ and plugs them into Rider's own features.
   asset can also be opened (selected and pinged) in Unity.
 - **Find Usages** (Alt+F7): graph references appear in a separate **NodeCanvas graphs** group.
 - **Rename** of a method, property, field, type or namespace updates every reference in the graphs, including
-  `$type`, `_type`, `_missingType`, `_baseInfo`, `_paramsInfo`, assembly-qualified generic arguments and the JSON
-  inside `_recoveryState` of `MissingAction`/`MissingCondition`.
-  - The YAML scalar is rewritten through decode → replace → encode with Unity's own line folding, so the result is
-    byte-for-byte what Unity writes.
+  `$type`, `_type`, `_missingType`, `_baseInfo`, `_paramsInfo`, `_genericArgumentsInfo`, assembly-qualified generic
+  arguments and the JSON inside `_recoveryState` of `MissingAction`/`MissingCondition`. Blackboard field and
+  property bindings (`_propertyPath` in the form `Type.member`) participate in navigation and Rename too.
+  - The plugin decodes the YAML scalar, applies all changes to the original references, then encodes the result
+    with Unity-style line folding. One scalar gets one edit, even for multiple overloads or a hierarchy.
   - Files with nothing to change are not touched.
   - The changes are part of the refactoring: one undo reverts them, and they appear in the preview.
 - **No false "unused" warnings**: members used only by graphs are treated as implicitly used. Getters and
@@ -65,14 +66,16 @@ graphs into account.
   [deferred cache](https://github.com/JetBrains/resharper-unity) of the platform, built in the background and
   persisted between sessions. Like the Unity plugin's own asset index, it is updated per file when the file
   changes on disk or in an editor. It does not touch the Unity plugin's YAML index.
-- A byte-level pre-filter (`_serializedGraph` / `_boundGraphSerialization`) skips files without graphs, so large scenes
-  are never decoded. On a synthetic project with ~4000 assets (including 3 × 50 MB scenes) and 60 graphs, this
-  plugin's own indexing work takes about 0.3 s.
+- A byte-level pre-filter (`_serializedGraph` / `_boundGraphSerialization`) skips disk files without graph markers.
+  Each graph is decoded once. A shared traversal collects member references, type names and source positions.
+  Rename and the moved-type quick-fix use this index to select candidate files before reading their documents.
+- Resolved usages are cached per member name while the graph index and PSI are unchanged. The bound graph display
+  filter applies after resolution, so it cannot exclude a graph from a refactoring.
 - If the solution has no `NodeCanvas.Framework.Graph` type (from sources or a DLL), the plugin does nothing.
 - A member is matched the way NodeCanvas' reflection resolves it:
   - the type by its CLR name (nested types with `+`), as written in `_baseInfo`;
-  - then the member by name, searching base classes first (`get_X`/`set_X` → property `X`);
-  - the overload by `_paramsInfo`.
+  - then the member on that type and its supertypes. `get_X` and `set_X` must match an existing accessor of `X`
+  - the overload by `_paramsInfo` and any serialized generic method arguments.
 
 ## Limitations
 
@@ -81,6 +84,8 @@ graphs into account.
 - *Move to namespace* and *Move type to outer scope* do not update graphs themselves: these refactorings have no
   extension point for participants. Afterwards the moved type is marked by the old-name inspection; apply its
   quick-fix (or use **Rename** on the type or namespace instead of moving it).
+- An unreadable graph is skipped and logged independently of other graphs in the file. Malformed recovery
+  strings are left intact. The parser limits nesting to 128 levels, including recovery strings.
 - Graphs stored in an external JSON file (`_externalSerializationFile`) are not supported.
 - Find Usages shows no preview pane for graph usages. Rider does not preview usages in Unity YAML assets, and the
   Unity plugin's own asset usages have no preview either.
@@ -124,13 +129,14 @@ dotnet test src/dotnet/NodeCanvasUsages.Core.Tests              # format tests, 
 - **Manual testing.** `scripts/make-sample-project.sh` turns `testData/project` into a solution Rider opens as a
   Unity project (`build/SampleUnityProject`). Run it with
   `./gradlew runIde -PLocalRiderPath=/Applications/Rider.app -PRunIdeSolution=build/SampleUnityProject/SampleUnityProject.sln`.
-  The sandbox needs a Rider license.
+  The sandbox needs a Rider license. The sample script requires a new or empty directory. Pass a different
+  target directory to preserve a previous test session and adjust `RunIdeSolution` accordingly.
 
 ### Layout
 
 | Path | Contents |
 |---|---|
-| `src/dotnet/NodeCanvasUsages.Core` | SDK-free format code: YAML scalar codec, Unity YAML container, FullSerializer JSON, scanner, rewriter |
+| `src/dotnet/NodeCanvasUsages.Core` | SDK-free YAML and JSON handling, graph traversal, batched edits, in-memory index and cache format |
 | `src/dotnet/NodeCanvasUsages.Core.Tests` | NUnit tests on `testData` (round trip, exact reference lists, byte-for-byte renames vs. golden files) |
 | `src/dotnet/ReSharperPlugin.NodeCanvasUsages` | Backend: index, resolver, Find Usages, Rename, usage suppressor, inspection; `Rider/` holds Code Vision, navigation and the options page |
 | `src/dotnet/ReSharperPlugin.NodeCanvasUsages.Unity` | Optional "Open in Unity" integration, loaded only with the Unity plugin |

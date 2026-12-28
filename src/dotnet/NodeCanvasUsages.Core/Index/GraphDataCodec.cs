@@ -1,38 +1,29 @@
 using System.Collections.Generic;
-using JetBrains.Serialization;
-using JetBrains.Util.PersistentMap;
+using System.IO;
 using NodeCanvasUsages.Core.Model;
 
-namespace ReSharperPlugin.NodeCanvasUsages.Index;
+namespace NodeCanvasUsages.Core.Index;
 
-/// <summary>Per-file payload of <see cref="NodeCanvasGraphCache"/>: every member and type reference found in the file.</summary>
-public sealed class NodeCanvasFileData
+public interface IGraphDataWriter
 {
-    // bump when the stored layout or the scanner's output changes
-    public const int FormatVersion = 6;
+    void Write(bool value);
+    void Write(int value);
+    void Write(string? value);
+}
 
-    /// <summary>Not a graph container.</summary>
-    public static readonly NodeCanvasFileData Empty = new(new List<GraphUsage>(), new List<string>(), isGraphFile: false);
+public interface IGraphDataReader
+{
+    bool ReadBoolean();
+    int ReadInt32();
+    string? ReadString();
+}
 
-    public static readonly IUnsafeMarshaller<NodeCanvasFileData> Marshaller =
-        new UniversalMarshaller<NodeCanvasFileData>(Read, Write);
+/// <summary>Persistent file layout. Increment the version for schema or scanner output changes.</summary>
+public static class GraphDataCodec
+{
+    public const int FormatVersion = 7;
 
-    public NodeCanvasFileData(IReadOnlyList<GraphUsage> usages, IReadOnlyList<string> typeNames, bool isGraphFile)
-    {
-        Usages = usages;
-        TypeNames = typeNames;
-        IsGraphFile = isGraphFile;
-    }
-
-    public IReadOnlyList<GraphUsage> Usages { get; }
-
-    /// <summary>CLR names of every type the graphs refer to (see <see cref="GraphScanner.ScanTypeNames"/>).</summary>
-    public IReadOnlyList<string> TypeNames { get; }
-
-    /// <summary>The file holds at least one serialized graph (it may still have no member references).</summary>
-    public bool IsGraphFile { get; }
-
-    private static void Write(UnsafeWriter writer, NodeCanvasFileData value)
+    public static void Write(IGraphDataWriter writer, GraphFileData value)
     {
         writer.Write(value.IsGraphFile);
         writer.Write(value.Usages.Count);
@@ -54,6 +45,7 @@ public sealed class NodeCanvasFileData
             writer.Write(u.IsWrite);
             writer.Write(u.MissingType);
             writer.Write(u.Offset);
+            writer.Write(u.GenericArgumentsInfo);
         }
 
         writer.Write(value.TypeNames.Count);
@@ -61,11 +53,11 @@ public sealed class NodeCanvasFileData
             writer.Write(name);
     }
 
-    private static NodeCanvasFileData Read(UnsafeReader reader)
+    public static GraphFileData Read(IGraphDataReader reader)
     {
         var isGraphFile = reader.ReadBoolean();
-        var count = reader.ReadInt32();
-        var usages = new List<GraphUsage>(count);
+        var count = ReadCount(reader);
+        var usages = new List<GraphUsage>();
         for (var i = 0; i < count; i++)
         {
             usages.Add(new GraphUsage(
@@ -84,14 +76,21 @@ public sealed class NodeCanvasFileData
                 taskType: reader.ReadString()!,
                 isWrite: reader.ReadBoolean(),
                 missingType: reader.ReadString(),
-                offset: reader.ReadInt32()));
+                offset: reader.ReadInt32(),
+                genericArgumentsInfo: reader.ReadString()));
         }
 
-        var typeCount = reader.ReadInt32();
-        var typeNames = new List<string>(typeCount);
+        var typeCount = ReadCount(reader);
+        var typeNames = new List<string>();
         for (var i = 0; i < typeCount; i++)
             typeNames.Add(reader.ReadString()!);
 
-        return new NodeCanvasFileData(usages, typeNames, isGraphFile);
+        return isGraphFile ? new GraphFileData(usages, typeNames) : GraphFileData.Empty;
+    }
+
+    private static int ReadCount(IGraphDataReader reader)
+    {
+        var count = reader.ReadInt32();
+        return count >= 0 ? count : throw new InvalidDataException("Negative graph index entry count");
     }
 }

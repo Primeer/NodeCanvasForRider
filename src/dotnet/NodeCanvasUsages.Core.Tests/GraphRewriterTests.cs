@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using NodeCanvasUsages.Core.Index;
 using NodeCanvasUsages.Core.Model;
 using NUnit.Framework;
 
@@ -162,5 +163,50 @@ public class GraphRewriterTests
         var edit = new TextEdit(2, 9, "XabZYcd").Trim("01abcabcd9");
         Assert.That(edit.Start, Is.EqualTo(2));
         Assert.That(GraphRewriter.Apply("01abcabcd9", new[] { edit }), Is.EqualTo("01XabZYcd9"));
+    }
+
+    [TestCase("rename-heal", "Heal", "Restore")]
+    [TestCase("rename-isdead", "IsDead", "IsDestroyed")]
+    [TestCase("rename-attack", "Attack", "Strike")]
+    [TestCase("type-bot-ns", "Demo.Game.Bot", "Demo.Bots.Bot")]
+    [TestCase("type-sensor", "Demo.Game.Bot+Sensor", "Demo.Game.Radar")]
+    public void IndexedRenameMatchesGolden(string golden, string oldName, string newName)
+    {
+        var index = new GraphIndex<string>();
+        var files = TestData.UnityFiles(TestData.Project).ToDictionary(path => path,
+            path => TestData.Read(Path.Combine(TestData.Project, path)));
+        foreach (var file in files)
+            index.Replace(file.Key, GraphScanner.ScanFile(file.Value, file.Key, e => Assert.Fail(e.Message)));
+
+        GraphRename change;
+        IEnumerable<string> candidates;
+        if (golden.StartsWith("type-", StringComparison.Ordinal))
+        {
+            var type = GraphRename.Type(oldName, newName);
+            candidates = index.FilesForTypeChange(type);
+            change = type;
+        }
+        else
+        {
+            var matches = index.GetByMemberName(oldName).Where(e => e.Usage.TypeName == "Demo.Game.Bot").ToList();
+            candidates = matches.Select(m => m.SourceFile).Distinct();
+            change = GraphRename.Members(matches.Select(m => m.Usage), newName);
+        }
+
+        var rewrite = GraphRename.Combine(new[] { change });
+        var changed = new List<string>();
+        foreach (var path in candidates)
+        {
+            var original = files[path];
+            var edits = GraphRewriter.ComputeJsonEdits(original, rewrite);
+            if (edits.Count == 0)
+                continue;
+            changed.Add(path);
+            var actual = GraphRewriter.Apply(original, edits.Select(edit => edit.Trim(original)));
+            Assert.That(actual, Is.EqualTo(TestData.Read(Path.Combine(TestData.Golden(golden), path))), path);
+            Assert.That(GraphRewriter.ComputeJsonEdits(actual, rewrite), Is.Empty, "second application: " + path);
+        }
+
+        Assert.That(changed, Is.EquivalentTo(TestData.UnityFiles(TestData.Golden(golden))));
     }
 }

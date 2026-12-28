@@ -17,7 +17,7 @@ using ReSharperPlugin.NodeCanvasUsages.Settings;
 namespace ReSharperPlugin.NodeCanvasUsages.Index;
 
 /// <summary>
-/// Rebuilds <see cref="NodeCanvasGraphCache"/> when its applicability changes (NodeCanvas appears in the solution,
+/// Rebuilds <see cref="NodeCanvasGraphCache"/> when its applicability changes (NodeCanvas is installed or removed,
 /// or indexing is switched on or off): the cache is invalidated and every asset file is re-queued, as
 /// resharper-unity's <c>UnityAssetsCacheUpdater</c> does for its own cache.
 /// </summary>
@@ -40,8 +40,8 @@ public class NodeCanvasGraphCacheUpdater
         myLocks = locks;
         myChangeManager = changeManager;
 
-        detector.Appeared += Rebuild;
-        lifetime.OnTermination(() => detector.Appeared -= Rebuild);
+        detector.AvailabilityChanged += Rebuild;
+        lifetime.OnTermination(() => detector.AvailabilityChanged -= Rebuild);
 
         settingsStore.BindToContextLive(lifetime, ContextRange.Smart(solution.ToDataContext2()))
             .GetValueProperty(lifetime, (NodeCanvasSettings s) => s.Enabled)

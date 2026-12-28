@@ -65,8 +65,8 @@ public class UnresolvedGraphReferenceAnalyzer : ElementProblemAnalyzer<IClassLik
         var isFirstPart = parts.Count == 0 || Equals(parts[0], element);
 
         var broken = usages
-            .Where(u => NodeCanvasUsageResolver.ResolveMember(type, u.Usage) == null)
-            .GroupBy(u => (u.Usage.MemberName, u.Usage.ParamsInfo, u.Usage.Kind == UsageKind.Field));
+            .GroupBy(u => u.Usage.Reference)
+            .Where(group => NodeCanvasUsageResolver.ResolveMember(type, group.First().Usage) == null);
         foreach (var group in broken)
         {
             var usage = group.First().Usage;
@@ -75,7 +75,7 @@ public class UnresolvedGraphReferenceAnalyzer : ElementProblemAnalyzer<IClassLik
                 continue;
             var sameName = SameName(element, usage);
 
-            var signature = usage.Kind == UsageKind.Field || usage.IsPropertyAccessor
+            var signature = usage.Kind is UsageKind.Field or UsageKind.Binding || usage.IsPropertyAccessor
                 ? ""
                 : $"({string.Join(", ", (usage.ParamsInfo ?? "").Split('|').Where(p => p.Length > 0).Select(ShortName))})";
             var what = sameName != null && signature.Length > 0

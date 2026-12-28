@@ -25,7 +25,7 @@ public class UsageResolverTests : BaseTestWithSingleProject
     {
         private readonly List<GraphUsageEntry> myEntries = new();
 
-        public FixtureIndex()
+        public FixtureIndex(IPsiSourceFile sourceFile)
         {
             var root = ProjectRoot();
             foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
@@ -34,14 +34,25 @@ public class UsageResolverTests : BaseTestWithSingleProject
             {
                 var text = File.ReadAllText(path, new UTF8Encoding(false));
                 foreach (var usage in GraphScanner.Scan(text, Path.GetFileName(path)))
-                    myEntries.Add(new GraphUsageEntry(null!, usage));
+                    myEntries.Add(new GraphUsageEntry(sourceFile, usage));
             }
         }
 
         public bool IsEnabled => true;
+        public int ModificationCount { get; private set; }
+        public int Lookups { get; private set; }
 
-        public IReadOnlyList<GraphUsageEntry> GetByMemberName(string plainMemberName) =>
-            myEntries.Where(e => e.Usage.PlainMemberName == plainMemberName).ToList();
+        public void Clear()
+        {
+            myEntries.Clear();
+            ModificationCount++;
+        }
+
+        public IReadOnlyList<GraphUsageEntry> GetByMemberName(string plainMemberName)
+        {
+            Lookups++;
+            return myEntries.Where(e => e.Usage.PlainMemberName == plainMemberName).ToList();
+        }
 
         public static string ProjectRoot()
         {
@@ -62,10 +73,10 @@ public class UsageResolverTests : BaseTestWithSingleProject
         {
             using (ReadLockCookie.Create())
             {
-                var resolver = new NodeCanvasUsageResolver(solution, new FixtureIndex());
                 var typeElement = solution.GetPsiServices().Symbols
                     .GetSymbolScope(LibrarySymbolScope.NONE, caseSensitive: true).GetTypeElementByCLRName(type);
                 Assert.That(typeElement, Is.Not.Null, type);
+                var resolver = new NodeCanvasUsageResolver(solution, new FixtureIndex(typeElement!.GetSourceFiles().First()));
                 var actual = select(typeElement!)
                     .SelectMany(e => resolver.FindUsages(e, includeBound: true))
                     .Select(e => $"{e.Usage.Presentation} [{e.Usage.MemberName}({e.Usage.ParamsInfo})]")
@@ -122,4 +133,57 @@ public class UsageResolverTests : BaseTestWithSingleProject
 
     [Test]
     public void UnusedMemberHasNone() => Check(Methods("CanSee"), "Demo.Game.Bot");
+
+    [Test]
+    public void ResolvesSerializedSignaturesAndRejectsRemovedAccessors()
+    {
+        WithSingleProject(new[] { "Bot.cs", "Stubs.cs" }, (_, solution, _) =>
+        {
+            using var read = ReadLockCookie.Create();
+            var scope = solution.GetPsiServices().Symbols.GetSymbolScope(LibrarySymbolScope.NONE, caseSensitive: true);
+            ITypeMember? Resolve(string typeName, string member, string parameters, string arguments = "")
+            {
+                var usage = new GraphUsage("Test", GraphKind.Unknown, null, 0, "#0", "Test",
+                    member.StartsWith("set_", StringComparison.Ordinal) ? UsageKind.Set : UsageKind.Call,
+                    typeName, member, null, parameters, null, "Task", false, null, 1, arguments);
+                return NodeCanvasUsageResolver.ResolveMember(scope.GetTypeElementByCLRName(usage.DeclaringTypeName)!, usage);
+            }
+
+            const string bot = "Demo.Game.Bot";
+            Assert.That(Resolve(bot, "set_IsDead", "System.Boolean"), Is.InstanceOf<IProperty>());
+            Assert.That(Resolve(bot, "set_Stamina", "System.Single"), Is.Null);
+            Assert.That(Resolve(bot, "set_IsDead", "System.Int32"), Is.Null);
+            Assert.That(Resolve(bot, "get_IsDead", "System.Boolean"), Is.Null);
+            Assert.That(Resolve(bot, "UpdateRef", "Demo.Game.Unit&, Demo"), Is.InstanceOf<IMethod>());
+            Assert.That(Resolve(bot, "Matrix", "Demo.Game.Unit[,]"), Is.InstanceOf<IMethod>());
+            Assert.That(Resolve("Demo.Game.Derived", "Store", bot), Is.InstanceOf<IMethod>());
+            Assert.That(Resolve("Demo.Game.Container`1[[Demo.Game.Bot, Demo]]", "Store", bot), Is.InstanceOf<IMethod>());
+            Assert.That(Resolve("Demo.Game.Container`1[[Demo.Game.Bot, Demo]]", "Store", "Demo.Game.Unit"), Is.Null);
+            var generic = (IMethod)Resolve(bot, "Send", "Demo.Game.Unit", "Demo.Game.Unit")!;
+            var ordinary = (IMethod)Resolve(bot, "Send", "Demo.Game.Unit")!;
+            Assert.That(generic.TypeParameters.Count, Is.EqualTo(1));
+            Assert.That(ordinary.TypeParameters.Count, Is.Zero);
+        });
+    }
+
+    [Test]
+    public void ReusesResultsAcrossDisplayFiltersAndInvalidatesAfterIndexChange()
+    {
+        WithSingleProject(new[] { "Bot.cs", "Stubs.cs" }, (_, solution, _) =>
+        {
+            using var read = ReadLockCookie.Create();
+            var psi = solution.GetPsiServices();
+            var bot = psi.Symbols.GetSymbolScope(LibrarySymbolScope.NONE, caseSensitive: true)
+                .GetTypeElementByCLRName("Demo.Game.Bot")!;
+            var index = new FixtureIndex(bot.GetSourceFiles().First());
+            var resolver = new NodeCanvasUsageResolver(solution, index);
+            var attack = bot.Methods.Single(m => m.ShortName == "Attack");
+            Assert.That(resolver.CountUsages(attack, includeBound: true), Is.EqualTo(2));
+            Assert.That(resolver.CountUsages(attack, includeBound: false), Is.EqualTo(1));
+            if (psi.CachesState.IsIdle.Value)
+                Assert.That(index.Lookups, Is.EqualTo(1));
+            index.Clear();
+            Assert.That(resolver.CountUsages(attack, includeBound: true), Is.Zero);
+        });
+    }
 }

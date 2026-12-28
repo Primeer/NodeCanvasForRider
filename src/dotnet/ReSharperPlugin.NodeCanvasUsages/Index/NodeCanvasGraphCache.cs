@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
 using JetBrains.Application.Parts;
 using JetBrains.Application.Settings;
 using JetBrains.DataFlow;
@@ -14,6 +13,7 @@ using JetBrains.ReSharper.Feature.Services.DeferredCaches;
 using JetBrains.ReSharper.Psi;
 using JetBrains.ReSharper.Psi.Caches;
 using JetBrains.Util;
+using NodeCanvasUsages.Core.Index;
 using NodeCanvasUsages.Core.Model;
 using ReSharperPlugin.NodeCanvasUsages.Settings;
 
@@ -36,6 +36,7 @@ public readonly struct GraphUsageEntry
 public interface IGraphUsageIndex
 {
     bool IsEnabled { get; }
+    int ModificationCount { get; }
 
     /// <summary>References whose member name (without <c>get_</c>/<c>set_</c>) is <paramref name="plainMemberName"/>.</summary>
     IReadOnlyList<GraphUsageEntry> GetByMemberName(string plainMemberName);
@@ -48,7 +49,7 @@ public interface IGraphUsageIndex
 /// Asset files come from the Unity plugin's external files module; this cache is separate from its YAML index.
 /// </summary>
 [SolutionComponent(Instantiation.DemandAnyThreadSafe)]
-public class NodeCanvasGraphCache : DeferredCacheBase<NodeCanvasFileData>, IGraphUsageIndex
+public class NodeCanvasGraphCache : DeferredCacheBase<GraphFileData>, IGraphUsageIndex
 {
     private static readonly HashSet<string> ourExtensions = new(StringComparer.OrdinalIgnoreCase) { "asset", "prefab", "unity" };
 
@@ -57,37 +58,35 @@ public class NodeCanvasGraphCache : DeferredCacheBase<NodeCanvasFileData>, IGrap
     private readonly IProperty<bool> myEnabled;
     private readonly IProperty<bool> myIncludeBound;
 
-    private readonly object myLock = new();
-    private readonly Dictionary<IPsiSourceFile, NodeCanvasFileData> myFiles = new();
-    private readonly Dictionary<string, List<GraphUsageEntry>> myByMember = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, List<GraphUsageEntry>> myByType = new(StringComparer.Ordinal);
-    // GraphScanner.ClrShortName → full CLR names of the types the graphs refer to → files
-    private readonly Dictionary<string, Dictionary<string, List<IPsiSourceFile>>> myTypeNamesByShortName =
-        new(StringComparer.Ordinal);
-    private int myVersion;
+    private readonly GraphIndex<IPsiSourceFile> myIndex = new();
 
     public NodeCanvasGraphCache(Lifetime lifetime, IPersistentIndexManager persistentIndexManager,
                                 NodeCanvasDetector detector, DocumentToProjectFileMappingStorage documents,
                                 ISettingsStore settingsStore, ISolution solution, ILogger logger)
-        : base(lifetime, persistentIndexManager, NodeCanvasFileData.Marshaller, logger)
+        : base(lifetime, persistentIndexManager, GraphDataMarshaller.Instance, logger)
     {
         myDetector = detector;
         myDocuments = documents;
         var settings = settingsStore.BindToContextLive(lifetime, ContextRange.Smart(solution.ToDataContext2()));
         myEnabled = settings.GetValueProperty(lifetime, (NodeCanvasSettings s) => s.Enabled);
         myIncludeBound = settings.GetValueProperty(lifetime, (NodeCanvasSettings s) => s.IncludeBoundGraphs);
+        myIncludeBound.Change.Advise_NoAcknowledgement(lifetime, args =>
+        {
+            if (args.HasNew && args.HasOld && args.New != args.Old)
+                Changed?.Invoke();
+        });
     }
 
     /// <summary>Persisted data from an older plugin build is discarded when this changes.</summary>
-    protected override string Version => NodeCanvasFileData.FormatVersion.ToString();
+    protected override string Version => GraphDataCodec.FormatVersion.ToString();
 
-    /// <summary>Raised after the index content changed (on the thread that merged the data).</summary>
+    /// <summary>Raised when the index content or the display filter changes.</summary>
     public event Action? Changed;
 
     /// <summary>Increments on every change; lets consumers cache derived data.</summary>
-    public int ModificationCount => myVersion;
+    public int ModificationCount => myIndex.ModificationCount;
 
-    public bool IsEnabled => myEnabled.Value;
+    public bool IsEnabled => myEnabled.Value && myDetector.IsNodeCanvasProject;
 
     /// <summary>Solution-level value of <see cref="NodeCanvasSettings.IncludeBoundGraphs"/>.</summary>
     public bool IncludeBoundGraphs => myIncludeBound.Value;
@@ -118,175 +117,69 @@ public class NodeCanvasGraphCache : DeferredCacheBase<NodeCanvasFileData>, IGrap
         }
         else
         {
-            var path = location.FullPath;
-            if (!File.Exists(path) || !MarkerScanner.ContainsFile(path))
-                return NodeCanvasFileData.Empty;
-            text = File.ReadAllText(path, new UTF8Encoding(false));
-        }
-
-        if (!MarkerScanner.ContainsGraph(text))
-            return NodeCanvasFileData.Empty;
-
-        var usages = GraphScanner.Scan(text, location.Name, e => Logger.Warn(e.Message));
-        var typeNames = GraphScanner.ScanTypeNames(text, location.Name);
-        Logger.Verbose("NodeCanvas: scanned {0}: {1} reference(s), {2} type(s)", location.Name, usages.Count,
-            typeNames.Count);
-        return new NodeCanvasFileData(usages, typeNames, isGraphFile: true);
-    }
-
-    protected override void MergeData(IPsiSourceFile sourceFile, NodeCanvasFileData data)
-    {
-        lock (myLock)
-        {
-            RemoveUnderLock(sourceFile);
-            if (data.IsGraphFile)
+            try
             {
-                myFiles[sourceFile] = data;
-                foreach (var usage in data.Usages)
-                {
-                    var entry = new GraphUsageEntry(sourceFile, usage);
-                    Add(myByMember, usage.PlainMemberName, entry);
-                    Add(myByType, usage.TypeName, entry);
-                }
-
-                foreach (var name in data.TypeNames)
-                {
-                    var shortName = GraphScanner.ClrShortName(name);
-                    if (!myTypeNamesByShortName.TryGetValue(shortName, out var names))
-                        myTypeNamesByShortName[shortName] = names = new Dictionary<string, List<IPsiSourceFile>>(StringComparer.Ordinal);
-                    if (!names.TryGetValue(name, out var files))
-                        names[name] = files = new List<IPsiSourceFile>();
-                    files.Add(sourceFile);
-                }
+                var contents = MarkerScanner.ReadGraphFile(location.FullPath);
+                if (contents == null)
+                    return GraphFileData.Empty;
+                text = contents;
             }
-
-            myVersion++;
+            catch (IOException e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // Unity can remove an asset while the deferred queue still contains its old path.
+                return GraphFileData.Empty;
+            }
         }
 
-        if (data.Usages.Count > 0)
-            Logger.Verbose($"NodeCanvas: {data.Usages.Count} member reference(s) in {sourceFile.GetLocation().Name}");
-        Changed?.Invoke();
+        var data = GraphScanner.ScanFile(text, location.Name, e => Logger.Warn(e.Message));
+        if (data.IsGraphFile)
+            Logger.Verbose("NodeCanvas: scanned {0}: {1} reference(s), {2} type(s)", location.Name, data.Usages.Count,
+                data.TypeNames.Count);
+        return data;
     }
 
-    protected override void DropData(IPsiSourceFile sourceFile, NodeCanvasFileData data)
+    protected override void MergeData(IPsiSourceFile sourceFile, GraphFileData data)
     {
-        lock (myLock)
-        {
-            RemoveUnderLock(sourceFile);
-            myVersion++;
-        }
+        if (myIndex.Replace(sourceFile, data))
+            Changed?.Invoke();
+    }
 
-        Changed?.Invoke();
+    protected override void DropData(IPsiSourceFile sourceFile, GraphFileData data)
+    {
+        if (myIndex.Drop(sourceFile))
+            Changed?.Invoke();
     }
 
     protected override void InvalidateData()
     {
-        lock (myLock)
-        {
-            myFiles.Clear();
-            myByMember.Clear();
-            myByType.Clear();
-            myTypeNamesByShortName.Clear();
-            myVersion++;
-        }
-
-        Changed?.Invoke();
+        if (myIndex.Clear())
+            Changed?.Invoke();
     }
 
-    private static void Add(Dictionary<string, List<GraphUsageEntry>> index, string key, GraphUsageEntry entry)
+    public bool HasTypes => myIndex.HasTypes;
+    public bool HasMemberName(string name) => myIndex.HasMemberName(name);
+
+    public IReadOnlyList<GraphUsageEntry> GetByTypeName(string name) => ValidEntries(myIndex.GetByTypeName(name));
+
+    public IReadOnlyList<GraphUsageEntry> GetByMemberName(string name) => ValidEntries(myIndex.GetByMemberName(name));
+
+    private static IReadOnlyList<GraphUsageEntry> ValidEntries(
+        IReadOnlyList<(IPsiSourceFile SourceFile, GraphUsage Usage)> entries)
     {
-        if (!index.TryGetValue(key, out var list))
-            index[key] = list = new List<GraphUsageEntry>();
-        list.Add(entry);
+        if (entries.Count == 0)
+            return Array.Empty<GraphUsageEntry>();
+        return entries.Where(e => e.SourceFile.IsValid()).Select(e => new GraphUsageEntry(e.SourceFile, e.Usage)).ToArray();
     }
 
-    private static void Remove(Dictionary<string, List<GraphUsageEntry>> index, IEnumerable<string> keys,
-                               IPsiSourceFile sourceFile)
+    public IReadOnlyList<(string TypeName, IReadOnlyList<IPsiSourceFile> Files)> GetTypeNamesByShortName(string shortName)
     {
-        foreach (var key in keys.Distinct())
-        {
-            if (!index.TryGetValue(key, out var list))
-                continue;
-            list.RemoveAll(e => Equals(e.SourceFile, sourceFile));
-            if (list.Count == 0)
-                index.Remove(key);
-        }
+        var names = myIndex.GetTypeNamesByShortName(shortName);
+        if (names.Count == 0)
+            return Array.Empty<(string, IReadOnlyList<IPsiSourceFile>)>();
+        return names.Select(n => (n.TypeName, (IReadOnlyList<IPsiSourceFile>)n.Files.Where(f => f.IsValid()).ToArray()))
+            .Where(n => n.Item2.Count > 0).ToArray();
     }
 
-    private void RemoveUnderLock(IPsiSourceFile sourceFile)
-    {
-        if (!myFiles.TryGetValue(sourceFile, out var old))
-            return;
-        myFiles.Remove(sourceFile);
-        Remove(myByMember, old.Usages.Select(u => u.PlainMemberName), sourceFile);
-        Remove(myByType, old.Usages.Select(u => u.TypeName), sourceFile);
-        foreach (var name in old.TypeNames)
-        {
-            var shortName = GraphScanner.ClrShortName(name);
-            if (!myTypeNamesByShortName.TryGetValue(shortName, out var names) || !names.TryGetValue(name, out var files))
-                continue;
-            files.Remove(sourceFile);
-            if (files.Count == 0)
-                names.Remove(name);
-            if (names.Count == 0)
-                myTypeNamesByShortName.Remove(shortName);
-        }
-    }
-
-    /// <summary>References whose <c>_baseInfo</c> names the type <paramref name="clrTypeName"/>.</summary>
-    public IReadOnlyList<GraphUsageEntry> GetByTypeName(string clrTypeName)
-    {
-        lock (myLock)
-        {
-            return myByType.TryGetValue(clrTypeName, out var list)
-                ? list.Where(e => e.SourceFile.IsValid()).ToList()
-                : (IReadOnlyList<GraphUsageEntry>)Array.Empty<GraphUsageEntry>();
-        }
-    }
-
-    /// <summary>
-    /// Full CLR names with the short name <paramref name="clrShortName"/> (<see cref="GraphScanner.ClrShortName"/>)
-    /// that some graph refers to, with the files that do.
-    /// </summary>
-    public IReadOnlyList<(string TypeName, IReadOnlyList<IPsiSourceFile> Files)> GetTypeNamesByShortName(string clrShortName)
-    {
-        lock (myLock)
-        {
-            if (!myTypeNamesByShortName.TryGetValue(clrShortName, out var names))
-                return Array.Empty<(string, IReadOnlyList<IPsiSourceFile>)>();
-            return names
-                .Select(n => (n.Key, (IReadOnlyList<IPsiSourceFile>)n.Value.Where(f => f.IsValid()).ToList()))
-                .Where(n => n.Item2.Count > 0)
-                .ToList();
-        }
-    }
-
-    public IReadOnlyList<GraphUsageEntry> GetByMemberName(string plainMemberName)
-    {
-        lock (myLock)
-        {
-            return myByMember.TryGetValue(plainMemberName, out var list)
-                ? list.Where(e => e.SourceFile.IsValid()).ToList()
-                : (IReadOnlyList<GraphUsageEntry>)Array.Empty<GraphUsageEntry>();
-        }
-    }
-
-    public bool HasMemberName(string plainMemberName)
-    {
-        lock (myLock)
-            return myByMember.ContainsKey(plainMemberName);
-    }
-
-    public IReadOnlyList<GraphUsageEntry> AllUsages()
-    {
-        lock (myLock)
-            return myFiles.SelectMany(f => f.Value.Usages.Select(u => new GraphUsageEntry(f.Key, u))).ToList();
-    }
-
-    /// <summary>Every file that holds a serialized graph.</summary>
-    public IReadOnlyList<IPsiSourceFile> GraphFiles()
-    {
-        lock (myLock)
-            return myFiles.Keys.Where(f => f.IsValid()).ToList();
-    }
+    public IReadOnlyList<IPsiSourceFile> FilesForTypeChange(GraphRename.TypeChange change) =>
+        myIndex.FilesForTypeChange(change).Where(f => f.IsValid()).ToArray();
 }
